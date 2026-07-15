@@ -16,12 +16,34 @@ from __future__ import annotations
 
 import os
 import socket
+import sys
 import tomllib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-# Repository root = parent of the gpusage package directory.
-PROJECT_DIR = Path(__file__).resolve().parents[1]
+
+def _project_dir() -> Path:
+    """The checkout directory, where all artifacts (var/, config) live.
+
+    Must resolve to the checkout for every supported install style:
+    - editable install / running from source: the package sits in the checkout,
+      so the parent of the package directory is it.
+    - a plain (non-editable) install into a venv created inside the checkout
+      (the documented setup): the package is copied into site-packages, so the
+      package parent is *not* the checkout — but the venv is at <checkout>/venv,
+      so the parent of sys.prefix is. We detect that by the pyproject marker.
+    """
+    # venv created inside the checkout: sys.prefix == <checkout>/venv
+    if sys.prefix != sys.base_prefix:
+        cand = Path(sys.prefix).resolve().parent
+        if (cand / "pyproject.toml").is_file():
+            return cand
+    pkg_parent = Path(__file__).resolve().parents[1]
+    return pkg_parent
+
+
+# Repository root = where var/ and the config file live.
+PROJECT_DIR = _project_dir()
 
 
 def _base_dir() -> Path:

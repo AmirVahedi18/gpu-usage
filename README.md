@@ -77,7 +77,7 @@ is git-ignored), so the code, the venv, and the data all sit together:
 cd /path/to/this/checkout
 python3 -m venv venv
 source venv/bin/activate       # so `gpusaged` is on PATH for the commands below
-pip install '.[nvml]'
+pip install -e '.[nvml]'       # editable, so artifacts land in this checkout's var/
 ```
 
 Then pick a supervisor to keep the daemon running across crashes and reboots.
