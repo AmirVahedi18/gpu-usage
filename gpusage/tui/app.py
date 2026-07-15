@@ -1,0 +1,406 @@
+"""The gpusage TUI: dashboard, jobs, users, GPUs — over the same Reader as
+the CLI.
+
+Data loading runs in a worker thread (a fresh read-only SQLite connection per
+refresh; connections are not shared across threads); the UI thread only
+paints. Live views refresh every 2s.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import DataTable, Footer, Header, Input, Sparkline, Static
+from textual.widgets import TabbedContent, TabPane
+
+from gpusage.config import Config
+from gpusage.core.timewin import PRESET_ORDER, TimeWindow, fmt_duration, fmt_ts, resolve
+from gpusage.store.reader import (
+    GpuReport, JobRow, LiveDevice, LiveProc, Reader, UserReport,
+)
+from gpusage.tui.format import (
+    downsample, gib, hbar, hours, meter, pct, user_chip, user_color,
+)
+
+SORT_CYCLE = [
+    ("gpu_hours", "GPU-h", lambda r: -r.residency_s),
+    ("utilized", "utilized", lambda r: -r.utilized_s),
+    ("gb_hours", "GB-h", lambda r: -r.gb_s),
+    ("efficiency", "efficiency", lambda r: -(r.efficiency or -1)),
+    ("jobs", "jobs", lambda r: -r.jobs_total),
+    ("recent", "recent", lambda r: -(r.last_active or 0)),
+    ("user", "user", lambda r: r.username.lower()),
+]
+
+SPARK_MINUTES = 15
+
+
+@dataclass
+class Bundle:
+    """Everything one refresh gathered, assembled off the UI thread."""
+
+    window: TimeWindow
+    coverage: float
+    live: tuple[float, list[LiveDevice], list[LiveProc]] | None
+    users: list[UserReport]
+    gpus: list[GpuReport]
+    jobs: list[JobRow]
+    gpu_sparks: dict[str, list[float]] = field(default_factory=dict)
+    window_s: float = 0.0
+    error: str | None = None
+
+
+class HelpScreen(ModalScreen[None]):
+    HELP = """\
+[b]gpusage — keys[/b]
+
+ [b]1-4[/b]  switch view (Dashboard / Jobs / Users / GPUs)
+ [b]w[/b]    cycle time window (1w → 12w → all)
+ [b]s[/b]    cycle sort column (Users view)
+ [b]/[/b]    filter jobs (substring or regex)
+ [b]r[/b]    toggle running-only (Jobs view)
+ [b]e[/b]    export Users view as CSV
+ [b]?[/b]    this help
+ [b]q[/b]    quit
+
+Metrics: [b]GPU-h[/b] = residency hours (a process held the GPU);
+[b]utilized[/b] = Σ util×Δt; [b]eff[/b] = utilized ÷ residency.
+All values are computed from past samples only.\
+"""
+
+    def compose(self) -> ComposeResult:
+        yield Static(self.HELP, id="help-body")
+
+    def on_key(self) -> None:
+        self.dismiss()
+
+
+class GpuSageApp(App):
+    TITLE = "gpusage"
+
+    CSS = """
+    #help-body {
+        width: 64; padding: 1 2; border: round $accent;
+        background: $surface; margin: 4 8;
+    }
+    .gpu-card {
+        border: round $primary-darken-1; padding: 0 1; margin: 0 1 1 1;
+        height: auto;
+    }
+    .gpu-card Sparkline { height: 1; margin: 0 0 0 0; }
+    #dash-users-title, .section-title { color: $text-muted; margin: 0 1; }
+    DataTable { height: 1fr; }
+    #jobs-filter { margin: 0 1; }
+    #topbar { dock: top; height: auto; }
+    #status-line {
+        /* A persistent bar just under the header, above the tabs — pinned by
+           the docked #topbar, so it is always visible without scrolling. */
+        height: 1;
+        padding: 0 1;
+        color: $text;
+        background: $boost;
+    }
+    """
+
+    BINDINGS = [
+        Binding("1", "tab('tab-dashboard')", "Dash", show=True),
+        Binding("2", "tab('tab-jobs')", "Jobs", show=True),
+        Binding("3", "tab('tab-users')", "Users", show=True),
+        Binding("4", "tab('tab-gpus')", "GPUs", show=True),
+        Binding("w", "cycle_window", "Window"),
+        Binding("s", "cycle_sort", "Sort"),
+        Binding("slash", "focus_filter", "Filter", key_display="/"),
+        Binding("r", "toggle_running", "Running"),
+        Binding("e", "export_csv", "Export"),
+        Binding("question_mark", "help", "Help", key_display="?"),
+        Binding("q", "quit", "Quit"),
+    ]
+
+    def __init__(self, db_path: Path, cfg: Config) -> None:
+        super().__init__()
+        self.db_path = db_path
+        self.cfg = cfg
+        self.window_idx = PRESET_ORDER.index("4w")
+        self.sort_idx = 0
+        self.running_only = False
+        self.filter_text = ""
+        self.bundle: Bundle | None = None
+        self._gpu_cards: dict[str, Static] = {}
+        self._gpu_hist: dict[str, tuple[Static, Sparkline]] = {}
+
+    # -- layout -----------------------------------------------------------------
+
+    def compose(self) -> ComposeResult:
+        # Header + status bar together in one docked container, so the status
+        # line is pinned at the very top and never scrolls out of view.
+        with Vertical(id="topbar"):
+            yield Header(show_clock=True)
+            yield Static("connecting…", id="status-line")
+        with TabbedContent(initial="tab-dashboard"):
+            with TabPane("Dashboard", id="tab-dashboard"):
+                with VerticalScroll(id="dash-scroll"):
+                    yield Static("GPUs (live)", classes="section-title")
+                    yield Static(id="dash-gpus-box")
+                    yield Static("Top users in window", id="dash-users-title",
+                                 classes="section-title")
+                    yield DataTable(id="dash-users")
+            with TabPane("Jobs", id="tab-jobs"):
+                yield Input(placeholder="filter: user or command (regex ok) — press /",
+                            id="jobs-filter")
+                yield DataTable(id="jobs-table")
+            with TabPane("Users", id="tab-users"):
+                yield DataTable(id="users-table")
+            with TabPane("GPUs", id="tab-gpus"):
+                yield VerticalScroll(id="gpus-scroll")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        dash = self.query_one("#dash-users", DataTable)
+        dash.add_columns("User", "GPU-h", "", "Utilized", "Eff", "GB-h", "Jobs")
+        dash.cursor_type = "row"
+        jobs = self.query_one("#jobs-table", DataTable)
+        jobs.add_columns("User", "State", "Started", "Runtime", "GPUs",
+                         "Util", "Peak mem", "Command")
+        jobs.cursor_type = "row"
+        jobs.zebra_stripes = True
+        users = self.query_one("#users-table", DataTable)
+        users.add_columns("User", "GPU-h", "", "Utilized", "Eff", "GB-h",
+                          "Avg util", "Peak util", "Avg mem", "Peak mem",
+                          "Jobs", "Active", "Runtime", "Last active")
+        users.cursor_type = "row"
+        users.zebra_stripes = True
+        self.set_interval(2.0, self.refresh_data)
+        self.refresh_data()
+
+    # -- data loading (worker thread) ---------------------------------------------
+
+    @work(thread=True, exclusive=True)
+    def refresh_data(self) -> None:
+        window = resolve(PRESET_ORDER[self.window_idx])
+        try:
+            reader = Reader.open(self.db_path)
+        except Exception as e:
+            self.call_from_thread(
+                self._apply,
+                Bundle(window, 0.0, None, [], [], [],
+                       error=f"cannot open {self.db_path}: {e} — "
+                             "set GPUSAGE_DB (or db_path in ~/.config/gpusage/config.toml) "
+                             "to the daemon account's database"),
+            )
+            return
+        try:
+            first = reader.first_sample_ts()
+            live = reader.live_snapshot(max_age_s=self.cfg.sample_interval_s * 3)
+            bundle = Bundle(
+                window=window,
+                coverage=reader.coverage(window),
+                live=live,
+                users=reader.user_reports(window),
+                gpus=reader.gpu_reports(window),
+                jobs=reader.jobs(
+                    window, running=self.running_only or None,
+                    nominal_interval=self.cfg.sample_interval_s,
+                    gap_factor=self.cfg.gap_factor, limit=300,
+                ),
+                window_s=window.duration_s(first_data_ts=first),
+            )
+            since = time.time() - SPARK_MINUTES * 60
+            for g in bundle.gpus:
+                series = [u for _, u, _ in reader.gpu_series(g.gpu_uuid, since)]
+                bundle.gpu_sparks[g.gpu_uuid] = downsample(series, 60)
+        except Exception as e:
+            bundle = Bundle(window, 0.0, None, [], [], [], error=str(e))
+        finally:
+            reader.close()
+        self.call_from_thread(self._apply, bundle)
+
+    # -- painting (UI thread) --------------------------------------------------------
+
+    def _apply(self, bundle: Bundle) -> None:
+        self.bundle = bundle
+        status = self.query_one("#status-line", Static)
+        daemon = "[green]● daemon live[/]" if bundle.live else "[red]○ daemon down[/]"
+        sort_label = SORT_CYCLE[self.sort_idx][1]
+        # The daemon/window line is always shown; on error we keep it and append
+        # the reason, so the status bar never goes blank.
+        line = (
+            f"{daemon}  window: [b]{bundle.window.label}[/b]"
+            f"  coverage: {bundle.coverage:.1%}  sort: {sort_label}"
+            f"{'  [yellow]running-only[/]' if self.running_only else ''}"
+        )
+        if bundle.error:
+            status.update(f"{daemon}  window: [b]{bundle.window.label}[/b]  "
+                          f"[red]⚠ {bundle.error}[/]")
+            return
+        status.update(line)
+        self._paint_dashboard(bundle)
+        self._paint_jobs(bundle)
+        self._paint_users(bundle)
+        self._paint_gpus(bundle)
+
+    def _paint_dashboard(self, b: Bundle) -> None:
+        box = self.query_one("#dash-gpus-box", Static)
+        if b.live is None:
+            box.update("[dim]no live data — daemon is not running; "
+                       "historical views still work[/]")
+        else:
+            _, devices, procs = b.live
+            by_gpu: dict[int, list[LiveProc]] = {}
+            for p in procs:
+                by_gpu.setdefault(p.gpu_idx, []).append(p)
+            lines = []
+            for d in devices:
+                mem_frac = d.mem_used_mib / d.mem_total_mib if d.mem_total_mib else 0
+                users = " ".join(
+                    user_chip(p.uid, p.username)
+                    for p in {p.uid: p for p in by_gpu.get(d.idx, [])}.values()
+                )
+                temp = f"{d.temp_c:.0f}°C" if d.temp_c is not None else "-"
+                power = f"{d.power_w:.0f}W" if d.power_w is not None else "-"
+                lines.append(
+                    f"[b]GPU{d.idx}[/b] {d.name[:22]:<22} "
+                    f"util {meter(d.util_pct / 100)} {d.util_pct:3.0f}%  "
+                    f"mem {meter(mem_frac)} {d.mem_used_mib / 1024:5.1f}/"
+                    f"{d.mem_total_mib / 1024:.0f}G  {temp} {power}  {users}"
+                )
+            box.update("\n".join(lines))
+
+        table = self.query_one("#dash-users", DataTable)
+        table.clear()
+        top = sorted(b.users, key=lambda r: -r.residency_s)[:8]
+        max_h = max((r.residency_s for r in top), default=0) or 1
+        for r in top:
+            table.add_row(
+                user_chip(r.uid, r.username),
+                hours(r.residency_s),
+                hbar(r.residency_s / max_h, 20, user_color(r.uid)),
+                hours(r.utilized_s),
+                "-" if r.efficiency is None else f"{r.efficiency:.0%}",
+                f"{r.gb_s / 3600:.0f}",
+                str(r.jobs_total),
+            )
+
+    def _paint_jobs(self, b: Bundle) -> None:
+        table = self.query_one("#jobs-table", DataTable)
+        table.clear()
+        rows = b.jobs
+        if self.filter_text:
+            try:
+                pattern = re.compile(self.filter_text, re.IGNORECASE)
+                rows = [j for j in rows
+                        if pattern.search(j.cmdline) or pattern.search(j.username)]
+            except re.error:
+                needle = self.filter_text.lower()
+                rows = [j for j in rows
+                        if needle in j.cmdline.lower() or needle in j.username.lower()]
+        for j in rows:
+            state = "[green]run[/]" if j.ended_at is None else f"[dim]{j.end_reason}[/]"
+            table.add_row(
+                user_chip(j.uid, j.username), state, fmt_ts(j.started_at),
+                fmt_duration(j.runtime_s), j.gpus or "-", pct(j.avg_util_pct),
+                gib(j.peak_mem_mib), j.cmdline[:70],
+                key=j.job_id,
+            )
+
+    def _paint_users(self, b: Bundle) -> None:
+        table = self.query_one("#users-table", DataTable)
+        table.clear()
+        rows = sorted(b.users, key=SORT_CYCLE[self.sort_idx][2])
+        max_h = max((r.residency_s for r in rows), default=0) or 1
+        for r in rows:
+            table.add_row(
+                user_chip(r.uid, r.username),
+                hours(r.residency_s),
+                hbar(r.residency_s / max_h, 16, user_color(r.uid)),
+                hours(r.utilized_s),
+                "-" if r.efficiency is None else f"{r.efficiency:.0%}",
+                f"{r.gb_s / 3600:.0f}",
+                pct(r.avg_util_pct), pct(r.peak_util_pct),
+                gib(r.avg_mem_mib), gib(r.peak_mem_mib),
+                str(r.jobs_total), str(r.jobs_active),
+                fmt_duration(r.runtime_total_s),
+                fmt_ts(r.last_active)[:10] if r.last_active else "-",
+                key=str(r.uid),
+            )
+
+    def _paint_gpus(self, b: Bundle) -> None:
+        scroll = self.query_one("#gpus-scroll", VerticalScroll)
+        for g in b.gpus:
+            if g.gpu_uuid not in self._gpu_hist:
+                text = Static(classes="gpu-card-text")
+                spark = Sparkline([], summary_function=max)
+                card = VerticalScroll(text, spark, classes="gpu-card")
+                card.can_focus = False
+                scroll.mount(card)
+                self._gpu_hist[g.gpu_uuid] = (text, spark)
+            text, spark = self._gpu_hist[g.gpu_uuid]
+            occ = f"{g.occupied_s / b.window_s:.0%}" if b.window_s > 0 else "-"
+            mig = " [cyan](MIG)[/]" if g.is_mig else ""
+            text.update(
+                f"[b]GPU{g.idx}[/b] {g.name}{mig}  "
+                f"occupancy [b]{occ}[/b]  avg util {pct(g.avg_util_pct)}  "
+                f"peak {pct(g.peak_util_pct)}  avg mem {gib(g.avg_mem_mib)}  "
+                f"peak {gib(g.peak_mem_mib)}   [dim]util, last {SPARK_MINUTES}m:[/]"
+            )
+            spark.data = b.gpu_sparks.get(g.gpu_uuid, []) or [0.0]
+
+    # -- actions --------------------------------------------------------------------
+
+    def action_tab(self, pane: str) -> None:
+        self.query_one(TabbedContent).active = pane
+
+    def action_cycle_window(self) -> None:
+        self.window_idx = (self.window_idx + 1) % len(PRESET_ORDER)
+        self.refresh_data()
+
+    def action_cycle_sort(self) -> None:
+        self.sort_idx = (self.sort_idx + 1) % len(SORT_CYCLE)
+        if self.bundle:
+            self._apply(self.bundle)
+
+    def action_toggle_running(self) -> None:
+        self.running_only = not self.running_only
+        self.refresh_data()
+
+    def action_focus_filter(self) -> None:
+        self.query_one(TabbedContent).active = "tab-jobs"
+        self.query_one("#jobs-filter", Input).focus()
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    def action_export_csv(self) -> None:
+        if not self.bundle:
+            return
+        from dataclasses import asdict
+
+        from gpusage.cli.render import _csv
+
+        label = PRESET_ORDER[self.window_idx]
+        dest = Path.cwd() / f"gpusage-users-{label}.csv"
+        dest.write_text(_csv([asdict(r) for r in self.bundle.users]) + "\n")
+        self.notify(f"exported {dest}", title="CSV export")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "jobs-filter":
+            self.filter_text = event.value
+            if self.bundle:
+                self._paint_jobs(self.bundle)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "jobs-filter":
+            self.query_one("#jobs-table", DataTable).focus()
+
+    def on_key(self, event) -> None:
+        # Escape leaves the filter input so app-level keys work again.
+        if event.key == "escape" and isinstance(self.focused, Input):
+            self.query_one("#jobs-table", DataTable).focus()
+            event.stop()

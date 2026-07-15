@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpusage"
+version = "0.1.0"
+description = "GPU usage accounting and reporting for shared lab servers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "textual>=0.80",
+]
+
+[project.optional-dependencies]
+nvml = ["nvidia-ml-py>=12.535.77"]
+dev = ["pytest>=8", "pytest-asyncio", "ruff", "mypy"]
+
+[project.scripts]
+gpusage = "gpusage.cli.main:main"
+gpusaged = "gpusage.daemon.main:main"
+
+[tool.setuptools.packages.find]
+include = ["gpusage*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "strict"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

@@ -1,0 +1,16 @@
+[Unit]
+Description=GPU usage accounting daemon (gpusage, unprivileged user service)
+After=graphical.target
+
+[Service]
+Type=simple
+# Edit both paths below to your checkout: the venv lives at <project>/venv and
+# all data lands in <project>/var/. The daemon runs fully unprivileged; an
+# exclusive flock inside gpusaged makes concurrent starts a no-op.
+WorkingDirectory=%h/Documents/Projects/UsageManagement
+ExecStart=%h/Documents/Projects/UsageManagement/venv/bin/gpusaged run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

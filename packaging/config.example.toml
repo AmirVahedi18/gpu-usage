@@ -1,0 +1,31 @@
+# gpusage configuration.
+# Copy to <project>/gpusage.toml to use it.
+# Search order: --config, $GPUSAGE_CONFIG, <project>/gpusage.toml.
+# $GPUSAGE_DB overrides db_path.
+#
+# All artifacts live inside the project directory by default: everything
+# under <project>/var/. Set $GPUSAGE_HOME to relocate that tree.
+# All keys optional; the values below (commented) are the defaults.
+
+#db_path = "var/usage.db"           # relative paths resolve under the project dir
+#backup_dir = "var/backup"
+#log_file = "var/gpusaged.log"      # "" = stderr only
+
+sample_interval_s = 5.0
+reconcile_interval_s = 60.0
+gap_factor = 2.0
+
+raw_retention_days = 30
+maintenance_hour_local = 3
+
+# "open": database world-readable, every user sees everything (default).
+# "restricted": database readable only by the daemon account's group.
+visibility = "open"
+
+system_uid_max = 999
+
+cmdline_max_len = 512
+cmdline_mask_patterns = [
+    '(?i)\\b(token|secret|password|passwd|api[_-]?key)=\\S+',
+    '\\bhf_[A-Za-z0-9]{20,}\\b',
+]
