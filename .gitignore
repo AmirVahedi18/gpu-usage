@@ -19,4 +19,5 @@ htmlcov/
 # gpusage runtime artifacts (all live inside the project dir now)
 /var/
 /gpusage.toml
+/wheelhouse/
 DESIGN.md

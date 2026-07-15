@@ -80,6 +80,9 @@ source venv/bin/activate       # so `gpusaged` is on PATH for the commands below
 pip install -e '.[nvml]'       # editable, so artifacts land in this checkout's var/
 ```
 
+**No internet on the server?** See [Offline install](#offline--air-gapped-install)
+below, then come back here for the supervisor step.
+
 Then pick a supervisor to keep the daemon running across crashes and reboots.
 
 **Option A — systemd user service (recommended).** Install the unit that ships in
@@ -122,6 +125,44 @@ export GPUSAGE_DB=/path/to/shared/checkout/var/usage.db   # then just run: gpusa
 # or, per-invocation:
 gpusage --db /path/to/shared/checkout/var/usage.db report
 ```
+
+---
+
+## Offline / air-gapped install
+
+`pip install -e '.[nvml]'` needs PyPI to fetch dependencies (`textual`,
+`nvidia-ml-py`, and their sub-deps). On a server with no internet, collect the
+wheels elsewhere and install from that local folder — no network needed on the
+server. The runtime deps are **pure-Python** (`py3-none-any`), so the connected
+machine does **not** need to match the server's OS or CPU; any Python 3.10+ works
+(gpusage supports Python 3.10 and newer).
+
+**1. On an internet-connected machine** (from the checkout root):
+
+```sh
+bash packaging/fetch-wheels.sh          # downloads everything into ./wheelhouse
+```
+
+**2. Copy both the checkout and `wheelhouse/` to the offline server** (e.g. via
+`scp`, USB, or your artifact store), keeping `wheelhouse/` next to the checkout.
+
+**3. On the offline server** (from the checkout root):
+
+```sh
+bash packaging/offline-install.sh       # creates venv/, installs from wheelhouse/
+source venv/bin/activate
+```
+
+That's equivalent to the manual command:
+
+```sh
+python3 -m venv venv
+venv/bin/pip install --no-index --find-links=wheelhouse '.[nvml]'
+```
+
+`--no-index` forbids any PyPI access; `--find-links` resolves every dependency
+(including the `setuptools`/`wheel` build backend) from the local wheels. After
+this, continue with a supervisor (systemd/cron) exactly as above.
 
 ---
 
