@@ -17,9 +17,13 @@ from __future__ import annotations
 import os
 import socket
 import sys
-import tomllib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # Python 3.10: the tomli backport (same API)
+    import tomli as tomllib
 
 
 def _project_dir() -> Path:

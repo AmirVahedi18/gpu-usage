@@ -7,10 +7,11 @@ name = "gpusage"
 version = "0.1.0"
 description = "GPU usage accounting and reporting for shared lab servers"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = "MIT"
 dependencies = [
     "textual>=0.80",
+    "tomli>=2.0; python_version < '3.11'",  # stdlib tomllib backport for 3.10
 ]
 
 [project.optional-dependencies]
@@ -30,4 +31,4 @@ asyncio_mode = "strict"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py310"
