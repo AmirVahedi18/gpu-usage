@@ -75,9 +75,7 @@ is git-ignored), so the code, the venv, and the data all sit together:
 
 ```sh
 cd /path/to/this/checkout
-python3 -m venv venv
-source venv/bin/activate       # so `gpusaged` is on PATH for the commands below
-pip install -e '.[nvml]'       # editable, so artifacts land in this checkout's var/
+python3 -m venv venv && source venv/bin/activate && pip install -e '.[nvml]'
 ```
 
 **No internet on the server?** See [Offline install](#offline--air-gapped-install)
@@ -93,9 +91,7 @@ boot without an interactive login:
 mkdir -p ~/.config/systemd/user
 cp packaging/gpusaged.user.service ~/.config/systemd/user/gpusaged.service
 # edit WorkingDirectory + ExecStart in that file to your checkout's absolute path
-systemctl --user daemon-reload
-systemctl --user enable --now gpusaged.service
-loginctl enable-linger "$USER"        # start at boot, survive logout
+systemctl --user daemon-reload && systemctl --user enable --now gpusaged.service && loginctl enable-linger "$USER"
 ```
 
 systemd restarts the daemon automatically (`Restart=always`), so crash recovery is
@@ -130,7 +126,7 @@ gpusage --db /path/to/shared/checkout/var/usage.db report
 
 ## Offline / air-gapped install
 
-`pip install -e '.[nvml]'` needs PyPI to fetch dependencies (`textual`,
+`pip install -e '.[nvml]'` needs PyPI tog fetch dependencies (`textual`,
 `nvidia-ml-py`, and their sub-deps). On a server with no internet, collect the
 wheels elsewhere and install from that local folder — no network needed on the
 server. The runtime deps are **pure-Python** (`py3-none-any`), so the connected
