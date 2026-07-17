@@ -101,14 +101,18 @@ def render_jobs(jobs: list[JobRow], fmt: str, title: str) -> str:
         return json.dumps([asdict(j) for j in jobs], indent=2)
     if fmt == "csv":
         return _csv([asdict(j) for j in jobs])
-    headers = ["User", "State", "Started", "Runtime", "GPUs", "Avg util", "Peak mem GiB", "Command"]
+    headers = ["User", "State", "PID", "Started", "Runtime", "GPUs", "GPU-h", "GB-h",
+               "Avg util", "Peak mem GiB", "Command"]
     rows = [
         [
             j.username,
             "run" if j.ended_at is None else (j.end_reason or "done"),
+            str(j.leader_pid) if j.ended_at is None else "-",
             fmt_ts(j.started_at),
             fmt_duration(j.runtime_s),
             j.gpus or "-",
+            _hours(j.residency_s),
+            "-" if j.gb_s is None else f"{j.gb_s / 3600:.1f}",
             _pct(j.avg_util_pct),
             _gib(j.peak_mem_mib),
             j.cmdline[:60],

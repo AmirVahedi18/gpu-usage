@@ -20,7 +20,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Header, Input, Sparkline, Static
+from textual.widgets import DataTable, Footer, Header, Input, Static
 from textual.widgets import TabbedContent, TabPane
 
 from gpusage.config import Config
@@ -29,8 +29,9 @@ from gpusage.store.reader import (
     GpuReport, JobRow, LiveDevice, LiveProc, Reader, UserReport,
 )
 from gpusage.tui.format import (
-    downsample, gib, hbar, hours, meter, pct, user_chip, user_color,
+    gib, hbar, hours, meter, pct, resample_1hz, user_chip, user_color,
 )
+from gpusage.tui.widgets import AxisChart
 
 SORT_CYCLE = [
     ("gpu_hours", "GPU-h", lambda r: -r.residency_s),
@@ -42,7 +43,11 @@ SORT_CYCLE = [
     ("user", "user", lambda r: r.username.lower()),
 ]
 
-SPARK_MINUTES = 15
+CHART_HEIGHT = 10  # rows per GPU-card diagram (util, memory)
+# How much 1s-resolution history to buffer per GPU. The chart only ever shows
+# as many trailing seconds as fit the terminal width, but we keep enough
+# buffered for very wide terminals.
+CHART_HISTORY_S = 900
 
 
 @dataclass
@@ -56,6 +61,7 @@ class Bundle:
     gpus: list[GpuReport]
     jobs: list[JobRow]
     gpu_sparks: dict[str, list[float]] = field(default_factory=dict)
+    gpu_mem_sparks: dict[str, list[float]] = field(default_factory=dict)
     window_s: float = 0.0
     error: str | None = None
 
@@ -97,7 +103,8 @@ class GpuSageApp(App):
         border: round $primary-darken-1; padding: 0 1; margin: 0 1 1 1;
         height: auto;
     }
-    .gpu-card Sparkline { height: 1; margin: 0 0 0 0; }
+    .gpu-card .chart-label { color: $text-muted; margin: 1 0 0 0; }
+    .gpu-card AxisChart { height: auto; margin: 0 0 0 0; }
     #dash-users-title, .section-title { color: $text-muted; margin: 0 1; }
     DataTable { height: 1fr; }
     #jobs-filter { margin: 0 1; }
@@ -136,7 +143,7 @@ class GpuSageApp(App):
         self.filter_text = ""
         self.bundle: Bundle | None = None
         self._gpu_cards: dict[str, Static] = {}
-        self._gpu_hist: dict[str, tuple[Static, Sparkline]] = {}
+        self._gpu_hist: dict[str, tuple[Static, Static, AxisChart, Static, AxisChart]] = {}
 
     # -- layout -----------------------------------------------------------------
 
@@ -169,8 +176,8 @@ class GpuSageApp(App):
         dash.add_columns("User", "GPU-h", "", "Utilized", "Eff", "GB-h", "Jobs")
         dash.cursor_type = "row"
         jobs = self.query_one("#jobs-table", DataTable)
-        jobs.add_columns("User", "State", "Started", "Runtime", "GPUs",
-                         "Util", "Peak mem", "Command")
+        jobs.add_columns("User", "State", "PID", "Started", "Runtime", "GPUs",
+                         "GPU-h", "GB-h", "Util", "Peak mem", "Command")
         jobs.cursor_type = "row"
         jobs.zebra_stripes = True
         users = self.query_one("#users-table", DataTable)
@@ -214,10 +221,18 @@ class GpuSageApp(App):
                 ),
                 window_s=window.duration_s(first_data_ts=first),
             )
-            since = time.time() - SPARK_MINUTES * 60
+            now_i = int(time.time())
+            since_i = now_i - CHART_HISTORY_S
+            until_i = now_i + 1
             for g in bundle.gpus:
-                series = [u for _, u, _ in reader.gpu_series(g.gpu_uuid, since)]
-                bundle.gpu_sparks[g.gpu_uuid] = downsample(series, 60)
+                raw = reader.gpu_series(g.gpu_uuid, since_i, until_i)
+                util_pairs = [(ts, u) for ts, u, _ in raw]
+                mem_pairs = [
+                    (ts, (m / g.mem_total_mib * 100.0) if g.mem_total_mib else 0.0)
+                    for ts, _, m in raw
+                ]
+                bundle.gpu_sparks[g.gpu_uuid] = resample_1hz(util_pairs, since_i, until_i)
+                bundle.gpu_mem_sparks[g.gpu_uuid] = resample_1hz(mem_pairs, since_i, until_i)
         except Exception as e:
             bundle = Bundle(window, 0.0, None, [], [], [], error=str(e))
         finally:
@@ -304,11 +319,15 @@ class GpuSageApp(App):
                 rows = [j for j in rows
                         if needle in j.cmdline.lower() or needle in j.username.lower()]
         for j in rows:
-            state = "[green]run[/]" if j.ended_at is None else f"[dim]{j.end_reason}[/]"
+            running = j.ended_at is None
+            state = "[green]run[/]" if running else f"[dim]{j.end_reason}[/]"
+            pid = str(j.leader_pid) if running else "-"
+            gpu_h = "-" if j.residency_s is None else hours(j.residency_s)
+            gb_h = "-" if j.gb_s is None else f"{j.gb_s / 3600:.1f}"
             table.add_row(
-                user_chip(j.uid, j.username), state, fmt_ts(j.started_at),
-                fmt_duration(j.runtime_s), j.gpus or "-", pct(j.avg_util_pct),
-                gib(j.peak_mem_mib), j.cmdline[:70],
+                user_chip(j.uid, j.username), state, pid, fmt_ts(j.started_at),
+                fmt_duration(j.runtime_s), j.gpus or "-", gpu_h, gb_h,
+                pct(j.avg_util_pct), gib(j.peak_mem_mib), j.cmdline[:70],
                 key=j.job_id,
             )
 
@@ -338,21 +357,32 @@ class GpuSageApp(App):
         for g in b.gpus:
             if g.gpu_uuid not in self._gpu_hist:
                 text = Static(classes="gpu-card-text")
-                spark = Sparkline([], summary_function=max)
-                card = VerticalScroll(text, spark, classes="gpu-card")
+                util_label = Static(classes="chart-label")
+                util_chart = AxisChart(height=CHART_HEIGHT, y_max=100.0, unit="%",
+                                        color="cyan")
+                mem_label = Static(classes="chart-label")
+                mem_chart = AxisChart(height=CHART_HEIGHT, y_max=100.0, unit="%",
+                                       color="magenta")
+                card = VerticalScroll(
+                    text, util_label, util_chart, mem_label, mem_chart,
+                    classes="gpu-card",
+                )
                 card.can_focus = False
                 scroll.mount(card)
-                self._gpu_hist[g.gpu_uuid] = (text, spark)
-            text, spark = self._gpu_hist[g.gpu_uuid]
+                self._gpu_hist[g.gpu_uuid] = (text, util_label, util_chart, mem_label, mem_chart)
+            text, util_label, util_chart, mem_label, mem_chart = self._gpu_hist[g.gpu_uuid]
             occ = f"{g.occupied_s / b.window_s:.0%}" if b.window_s > 0 else "-"
             mig = " [cyan](MIG)[/]" if g.is_mig else ""
             text.update(
                 f"[b]GPU{g.idx}[/b] {g.name}{mig}  "
                 f"occupancy [b]{occ}[/b]  avg util {pct(g.avg_util_pct)}  "
                 f"peak {pct(g.peak_util_pct)}  avg mem {gib(g.avg_mem_mib)}  "
-                f"peak {gib(g.peak_mem_mib)}   [dim]util, last {SPARK_MINUTES}m:[/]"
+                f"peak {gib(g.peak_mem_mib)}"
             )
-            spark.data = b.gpu_sparks.get(g.gpu_uuid, []) or [0.0]
+            util_label.update("util % (1s per column):")
+            util_chart.update_data(b.gpu_sparks.get(g.gpu_uuid, []))
+            mem_label.update("mem % (1s per column):")
+            mem_chart.update_data(b.gpu_mem_sparks.get(g.gpu_uuid, []))
 
     # -- actions --------------------------------------------------------------------
 

@@ -44,13 +44,21 @@ def gib(mib: float | None) -> str:
     return "-" if mib is None else f"{mib / 1024:.1f}G"
 
 
-def downsample(values: list[float], buckets: int) -> list[float]:
-    """Mean-pool a series to at most `buckets` points."""
-    if len(values) <= buckets or buckets <= 0:
-        return values
-    size = len(values) / buckets
-    out = []
-    for i in range(buckets):
-        chunk = values[int(i * size) : max(int((i + 1) * size), int(i * size) + 1)]
-        out.append(sum(chunk) / len(chunk))
+def resample_1hz(series: list[tuple[float, float]], since: int, until: int) -> list[float]:
+    """One value per whole second in [since, until), forward-filled from the
+    last sample at or before that second (0.0 before the first sample seen).
+
+    Never merges/averages seconds together — each output element is exactly
+    one second of wall-clock time, so a chart plotting this 1:1 by column
+    never blends two seconds into one bar.
+    """
+    out: list[float] = []
+    idx = 0
+    n = len(series)
+    last = 0.0
+    for sec in range(since, until):
+        while idx < n and series[idx][0] <= sec:
+            last = series[idx][1]
+            idx += 1
+        out.append(last)
     return out

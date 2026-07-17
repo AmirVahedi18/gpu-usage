@@ -76,7 +76,7 @@ for pid in $(pgrep -f 'gpusaged|bin/gpusage' 2>/dev/null); do
 done
 
 echo "== removing project artifacts (var/, venv, config) and any legacy dirs =="
-for d in "$VAR" "$VENV" \
+for d in "$VAR" "$PROJECT_CONFIG" "$VENV" \
          "$LEGACY_DATA" "$LEGACY_STATE" "$LEGACY_CONFIG" "$LEGACY_VENV" "$LEGACY_DOTVENV"; do
     [ -e "$d" ] && rm -rf "$d" && say "removed $d"
 done

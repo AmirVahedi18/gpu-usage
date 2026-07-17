@@ -72,6 +72,7 @@ class JobRow:
     job_id: str
     uid: int
     username: str
+    leader_pid: int
     cmdline: str
     attrib_source: str
     started_at: float
@@ -84,6 +85,7 @@ class JobRow:
     utilized_s: float | None
     avg_util_pct: float | None
     peak_mem_mib: float | None
+    gb_s: float | None  # Σ (GiB used × Δt); GB-h = gb_s / 3600
 
 
 @dataclass(frozen=True)
@@ -327,7 +329,8 @@ class Reader:
                                    THEN sm_util_pct / 100.0 * dt END) utilized_s,
                           SUM(CASE WHEN sm_util_pct IS NOT NULL THEN sm_util_pct * dt END) u_dt,
                           SUM(CASE WHEN sm_util_pct IS NOT NULL THEN dt END) known_dt,
-                          MAX(mem_used_mib) peak_mem_mib
+                          MAX(mem_used_mib) peak_mem_mib,
+                          SUM(mem_used_mib / 1024.0 * dt) gb_s
                    FROM d""",
                 (cap, nominal_interval, j["job_id"]),
             ).fetchone()
@@ -345,6 +348,7 @@ class Reader:
             out.append(
                 JobRow(
                     job_id=j["job_id"], uid=j["uid"], username=j["username"],
+                    leader_pid=j["leader_pid"],
                     cmdline=j["cmdline"], attrib_source=j["attrib_source"],
                     started_at=j["started_at"], ended_at=j["ended_at"],
                     end_reason=j["end_reason"],
@@ -354,6 +358,7 @@ class Reader:
                     utilized_s=agg["utilized_s"] if has_samples else None,
                     avg_util_pct=(agg["u_dt"] / known_dt) if known_dt else None,
                     peak_mem_mib=agg["peak_mem_mib"],
+                    gb_s=agg["gb_s"] if has_samples else None,
                 )
             )
         return out

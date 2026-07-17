@@ -7,6 +7,7 @@ from gpusage.core.metrics import MetricAccum
 from gpusage.core.model import DeviceInfo, Job
 from gpusage.store.writer import Store
 from gpusage.tui.app import GpuSageApp
+from gpusage.tui.widgets import AxisChart
 
 T0_HOURS_AGO = 2
 
@@ -43,6 +44,8 @@ async def test_tui_views_and_keys(seeded_db):
         assert app.query_one("#users-table").row_count == 1
         assert app.query_one("#jobs-table").row_count == 1
         assert len(app.query(".gpu-card")) == 1
+        # each GPU card shows two axis charts: utilization and memory
+        assert len(app.query(AxisChart)) == 2
         # daemon-down banner (no recent samples)
         status = app.query_one("#status-line").content
         assert "daemon down" in str(status)
