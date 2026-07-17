@@ -25,6 +25,16 @@ class TestConfigPaths:
         assert cfg.db_path == project_dir / "var/usage.db"
         assert cfg.backup_dir == project_dir / "var/backup"
         assert cfg.log_file == project_dir / "var/gpusaged.log"
+        assert cfg.tui_refresh_interval_s == 1.0
+
+    def test_tui_refresh_interval_configurable(self, project_dir):
+        (project_dir / "gpusage.toml").write_text("tui_refresh_interval_s = 0.25\n")
+        assert Config.load().tui_refresh_interval_s == 0.25
+
+    def test_tui_refresh_interval_must_be_positive(self, project_dir):
+        (project_dir / "gpusage.toml").write_text("tui_refresh_interval_s = 0\n")
+        with pytest.raises(ValueError, match="tui_refresh_interval_s"):
+            Config.load()
 
     def test_gpusage_home_relocates_base(self, monkeypatch, project_dir, tmp_path):
         monkeypatch.setenv("GPUSAGE_HOME", str(tmp_path / "elsewhere"))

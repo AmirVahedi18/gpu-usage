@@ -218,10 +218,13 @@ the `$GPUSAGE_DB` / `$GPUSAGE_CONFIG` environment variables.
 ### Interactive dashboard (TUI)
 
 ```sh
-gpusage        # or: gpusage tui
+gpusage                    # or: gpusage tui
+gpusage --refresh 0.5      # repaint every 0.5s instead of the 1s default
 ```
 
-Four live-refreshing views, switched with the number keys:
+Four live-refreshing views, switched with the number keys. All views repaint
+on the same timer, every `tui_refresh_interval_s` (default 1s) — set it in the
+config file or override it per-run with `--refresh <seconds>`:
 
 | Key | Action |
 |-----|--------|
@@ -291,6 +294,7 @@ keys (all optional):
 # Relative paths resolve under the project directory; absolute paths are used as-is.
 db_path = "var/usage.db"
 sample_interval_s = 5.0        # how often the daemon samples
+tui_refresh_interval_s = 1.0   # how often the TUI repaints (override: --refresh)
 raw_retention_days = 30        # how long raw samples are kept
 maintenance_hour_local = 3     # nightly housekeeping hour
 visibility = "open"            # "open" = world-readable; "restricted" = group-only

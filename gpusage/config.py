@@ -89,6 +89,8 @@ class Config:
 
     sample_interval_s: float = 5.0
     reconcile_interval_s: float = 60.0
+    # How often the TUI repaints (all views, all data) from the database.
+    tui_refresh_interval_s: float = 1.0
     # A gap between samples longer than gap_factor * sample_interval_s is not
     # integrated over (daemon stall, suspend); it becomes a coverage gap instead.
     gap_factor: float = 2.0
@@ -133,6 +135,10 @@ class Config:
             cfg = replace(cfg, db_path=Path(os.environ["GPUSAGE_DB"]).expanduser())
         if cfg.visibility not in ("open", "restricted"):
             raise ValueError(f"visibility must be 'open' or 'restricted', got {cfg.visibility!r}")
+        if cfg.tui_refresh_interval_s <= 0:
+            raise ValueError(
+                f"tui_refresh_interval_s must be > 0, got {cfg.tui_refresh_interval_s!r}"
+            )
         return cfg
 
     @staticmethod

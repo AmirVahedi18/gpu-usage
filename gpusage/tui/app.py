@@ -3,7 +3,9 @@ the CLI.
 
 Data loading runs in a worker thread (a fresh read-only SQLite connection per
 refresh; connections are not shared across threads); the UI thread only
-paints. Live views refresh every 2s.
+paints. Live views refresh on a timer whose period is
+``cfg.tui_refresh_interval_s`` (default 1s), configurable via
+``tui_refresh_interval_s`` in the config file or ``--refresh`` on the CLI.
 """
 
 from __future__ import annotations
@@ -177,7 +179,7 @@ class GpuSageApp(App):
                           "Jobs", "Active", "Runtime", "Last active")
         users.cursor_type = "row"
         users.zebra_stripes = True
-        self.set_interval(2.0, self.refresh_data)
+        self.set_interval(self.cfg.tui_refresh_interval_s, self.refresh_data)
         self.refresh_data()
 
     # -- data loading (worker thread) ---------------------------------------------

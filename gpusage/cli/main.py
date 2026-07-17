@@ -34,6 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gpusage", description=__doc__)
     parser.add_argument("--config", type=Path, default=None, help="config TOML path")
     parser.add_argument("--db", type=Path, default=None, help="database path override")
+    parser.add_argument("--refresh", type=float, default=None,
+                        help="TUI refresh interval in seconds "
+                             "(default: tui_refresh_interval_s, 1.0)")
     sub = parser.add_subparsers(dest="cmd")
 
     def common(p):
@@ -72,8 +75,15 @@ def main(argv: list[str] | None = None) -> int:
     db_path = args.db or cfg.db_path
 
     if args.cmd in (None, "tui"):
+        from dataclasses import replace
+
         from gpusage.tui.app import GpuSageApp
 
+        if args.refresh is not None:
+            if args.refresh <= 0:
+                print(f"error: --refresh must be > 0, got {args.refresh}", file=sys.stderr)
+                return 1
+            cfg = replace(cfg, tui_refresh_interval_s=args.refresh)
         GpuSageApp(db_path=db_path, cfg=cfg).run()
         return 0
 

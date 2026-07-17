@@ -11,9 +11,11 @@
 #backup_dir = "var/backup"
 #log_file = "var/gpusaged.log"      # "" = stderr only
 
-sample_interval_s = 5.0
+sample_interval_s = 1.0
 reconcile_interval_s = 60.0
 gap_factor = 2.0
+
+tui_refresh_interval_s = 1.0       # how often the TUI repaints (override with --refresh)
 
 raw_retention_days = 30
 maintenance_hour_local = 3
