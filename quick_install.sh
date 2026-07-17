@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 echo "Uninstalling the package..."
-./packaging/uninstall.sh --root --yes
+./packaging/uninstall.sh --yes
 
 echo "Installing the UI package..."
 python3 -m venv venv && source venv/bin/activate && pip install -e '.[nvml]'
