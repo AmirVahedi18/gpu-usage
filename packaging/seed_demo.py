@@ -2,15 +2,13 @@
 
 Generates a cast of users, a handful of GPUs, and a few weeks of jobs with
 varied utilization/memory profiles, then feeds synthetic samples through the
-*real* TickIntegrator + Store so the rollups, raw samples, and jobs table are
-mutually consistent (exactly what the daemon would have written).
+*real* TickIntegrator + Store so the rollups, per-job totals, raw samples, and
+jobs table are mutually consistent (exactly what the daemon would have written).
+Raw samples older than raw_retention_days are pruned at the end, as the daemon
+would.
 
 Usage:
     python packaging/seed_demo.py [--db PATH] [--days 30] [--interval 120]
-
-The chosen --interval MUST equal the reader's sample_interval_s (set it in
-~/.config/gpusage/config.toml) or the Jobs view's per-sample columns will
-under-report. This script prints a reminder at the end.
 """
 
 from __future__ import annotations
@@ -36,6 +34,7 @@ from gpusage.core.model import (
     UTIL_PERPROC,
     job_id_for,
 )
+from gpusage.agg.rollup import prune_raw
 from gpusage.config import Config
 from gpusage.store.writer import Store
 
@@ -249,6 +248,8 @@ def main() -> int:
             store.add_user_rollup_delta(hour, uid, gpu_uuid, d.acc, d.occupied_s)
         for (hour, gpu_uuid), d in deltas.gpu.items():
             store.add_gpu_rollup_delta(hour, gpu_uuid, d.acc, d.occupied_s)
+        for (job_id, gpu_uuid), d in deltas.job.items():
+            store.add_job_delta(job_id, gpu_uuid, d)
         if tick % BATCH == BATCH - 1:
             store.conn.execute("COMMIT")
 
@@ -257,12 +258,12 @@ def main() -> int:
 
     if store.conn.in_transaction:
         store.conn.execute("COMMIT")
+    prune_raw(store, cfg.raw_retention_days, now)
+    store.incremental_vacuum()
     store.conn.execute("PRAGMA optimize")
     store.fix_permissions()
     store.close()
     print("done.")
-    print(f"NOTE: set  sample_interval_s = {interval:.0f}  in "
-          f"~/.config/gpusage/config.toml so the Jobs view matches this data.")
     return 0
 
 

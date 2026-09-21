@@ -56,7 +56,7 @@ root). No home or system directories are touched.
 | What | Path |
 |------|------|
 | Database | `<project>/var/usage.db` |
-| Backups | `<project>/var/backup/` |
+| Backups (gzip-compressed, last 7 nights) | `<project>/var/backup/` |
 | Daemon log (rotating) | `<project>/var/gpusaged.log` |
 | Lock file | `<project>/var/gpusaged.lock` |
 | Config (optional) | `<project>/gpusage.toml` |
@@ -194,17 +194,64 @@ journalctl --user -u gpusaged -f         # follow its logs
 **Stopping the cron-started daemon** (Option B): remove the two lines with
 `crontab -e`, then `pkill -f 'gpusaged run'`.
 
-**Housekeeping** happens nightly at `maintenance_hour_local` (default 03:00 local):
-old raw samples past `raw_retention_days` are pruned, an integrity check runs, and
-a dated backup is written (last 7 kept).
+**What is stored, and for how long.** Every tick the daemon updates small
+running totals — per user/GPU/hour and per job/GPU — that every report and view
+is built from; those are kept forever and grow by kilobytes a day. The raw
+per-tick samples are only a short-lived cache (the live view, the GPU charts,
+`rebuild`) and are pruned continuously past `raw_retention_days` (default 1
+day). A busy server's database therefore stays in the tens-to-hundreds of MB
+instead of growing without bound.
 
-**Rebuilding** recomputes the rolled-up aggregates from raw samples (rarely needed —
-e.g. after changing aggregation logic). Stop the daemon first, since it needs the
-lock:
+**Housekeeping** happens nightly at `maintenance_hour_local` (default 03:00 local):
+an integrity check runs, a dated gzip-compressed backup is written
+(`var/backup/usage-YYYY-MM-DD.db.gz`, last 7 kept; raw samples are left out
+because the totals already summarize them), and free pages are returned to the
+filesystem. To restore one: stop the daemon, then
+`gunzip -c var/backup/usage-<date>.db.gz > var/usage.db && rm -f var/usage.db-wal var/usage.db-shm`.
+
+**Rebuilding** recomputes the rolled-up aggregates (and per-job totals) from raw
+samples — rarely needed, e.g. after changing aggregation logic. It can only reach
+back as far as the raw samples do (`raw_retention_days`); older hours are left
+untouched. Stop the daemon first, since it needs the lock:
 
 ```sh
-gpusaged rebuild --window 4w    # window: 1w, 4w, all, or YYYY-MM-DD..YYYY-MM-DD
+gpusaged rebuild --window 1w    # window: 1w, 4w, all, or YYYY-MM-DD..YYYY-MM-DD
 ```
+
+### Upgrading an existing installation (storage migration)
+
+Databases created before the compact storage format (schema v2) kept 30 days of
+per-second raw samples plus seven full uncompressed backups — tens of GB on a
+busy server. After pulling the new code, run the one-time migration **as the
+daemon account**, from the checkout:
+
+```sh
+# 1. keep 1 day of raw samples (older configs copied from the example say 30)
+sed -i 's/^raw_retention_days = .*/raw_retention_days = 1/' gpusage.toml
+# 2. migrate: stops the daemon, converts the database, starts the daemon again
+bash packaging/migrate.sh
+```
+
+Ask lab members to close any open `gpusage` windows first: a session started
+before the upgrade keeps running the old code, which is slow against the new
+format (anything started afterwards uses the new code). The script prints what
+it will do and asks before touching anything. It then
+
+1. deletes the old uncompressed daily backups (`var/backup/usage-*.db`),
+2. writes **one** compressed copy of the current database
+   (`var/backup/pre-v2-<date>.db.gz`) — delete it yourself once you are happy,
+3. computes per-job totals from the raw samples still on disk, keeps only
+   `raw_retention_days` of raw samples, and compacts the file.
+
+Expect a few minutes and a coverage gap of that length for a multi-GB database.
+Options: `--yes` (no prompt), `--keep-old-backups`, `--no-backup`. Jobs whose raw
+samples were already pruned before the migration keep their start/end/command but
+show `-` for GPU-h, GB-h, util and memory, as they already did.
+
+If the daemon is simply restarted on the new code instead, it performs the same
+database conversion by itself on startup — just without the pre-migration
+backup and without deleting the old backups (the nightly rotation replaces them
+within a week).
 
 ---
 
@@ -222,9 +269,11 @@ gpusage                    # or: gpusage tui
 gpusage --refresh 0.5      # repaint every 0.5s instead of the 1s default
 ```
 
-Four live-refreshing views, switched with the number keys. All views repaint
-on the same timer, every `tui_refresh_interval_s` (default 1s) — set it in the
-config file or override it per-run with `--refresh <seconds>`:
+Four live-refreshing views, switched with the number keys. The visible view
+repaints every `tui_refresh_interval_s` (default 1s) — set it in the config file
+or override it per-run with `--refresh <seconds>`. Only the visible view is
+loaded and repainted, and tables update in place, so an open dashboard costs
+about 1% of a CPU core:
 
 | Key | Action |
 |-----|--------|
@@ -295,7 +344,7 @@ keys (all optional):
 db_path = "var/usage.db"
 sample_interval_s = 5.0        # how often the daemon samples
 tui_refresh_interval_s = 1.0   # how often the TUI repaints (override: --refresh)
-raw_retention_days = 30        # how long raw samples are kept
+raw_retention_days = 1         # how long raw per-tick samples are kept (days, may be fractional)
 maintenance_hour_local = 3     # nightly housekeeping hour
 visibility = "open"            # "open" = world-readable; "restricted" = group-only
 ```

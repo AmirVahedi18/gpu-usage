@@ -192,6 +192,57 @@ class TestPipeline:
             assert a[:2] == b[:2]
             assert a[2:] == pytest.approx(b[2:])
 
+    def test_rebuild_matches_live_job_stats(self, world):
+        store, nvml, pipeline, fake_proc = world
+        run_ticks(pipeline, T0, 20)
+        nvml._devices["GPU-bbb"].procs = []
+        fake_proc.remove(2000)
+        run_ticks(pipeline, T0 + 20 * INTERVAL, 10)
+        query = "SELECT * FROM job_gpu_stats ORDER BY job_id, gpu_uuid"
+        live = store.conn.execute(query).fetchall()
+        store.conn.execute("UPDATE job_gpu_stats SET residency_s = 0")  # corrupt them
+
+        rebuild_range(store, T0, T0 + 30 * INTERVAL, INTERVAL)
+
+        rebuilt = store.conn.execute(query).fetchall()
+        assert len(live) == len(rebuilt) == 2
+        for a, b in zip(live, rebuilt):
+            assert a[:2] == b[:2]
+            assert a[2:] == pytest.approx(b[2:])
+
+    def test_job_stats_add_up_to_user_rollups(self, world):
+        store, _, pipeline, _ = world
+        run_ticks(pipeline, T0 + HOUR - 30, 20)  # straddles an hour boundary
+        per_user_jobs = dict(store.conn.execute(
+            """SELECT j.uid, SUM(s.residency_s) FROM job_gpu_stats s
+               JOIN jobs j USING(job_id) GROUP BY j.uid"""))
+        per_user_rollups = dict(store.conn.execute(
+            "SELECT uid, SUM(residency_s) FROM rollup_user_hour GROUP BY uid"))
+        assert per_user_jobs == pytest.approx(per_user_rollups)
+        assert per_user_jobs[1001] == pytest.approx(2 * 20 * INTERVAL)  # two processes
+
+    def test_rebuild_never_wipes_hours_whose_raw_samples_are_pruned(self, world):
+        store, _, pipeline, _ = world
+        run_ticks(pipeline, T0, 3 * HOUR // int(INTERVAL))  # three full hours
+        before = store.conn.execute(
+            "SELECT hour_ts, SUM(residency_s) FROM rollup_user_hour GROUP BY hour_ts"
+        ).fetchall()
+        assert len(before) == 4  # the first tick's interval reaches into the prior hour
+        # raw retention dropped the first 90 minutes
+        with store.tick_transaction():
+            store.prune_raw_samples(T0 + 1.5 * HOUR)
+
+        done = rebuild_range(store, T0, T0 + 3 * HOUR, INTERVAL)
+
+        assert done == (T0 + 2 * HOUR, T0 + 3 * HOUR)  # only the fully covered hour
+        after = store.conn.execute(
+            "SELECT hour_ts, SUM(residency_s) FROM rollup_user_hour GROUP BY hour_ts"
+        ).fetchall()
+        assert [h for h, _ in after] == [h for h, _ in before]
+        for (_, a), (_, b) in zip(before, after):
+            assert a == pytest.approx(b)
+        assert rebuild_range(store, T0, T0 + 1.5 * HOUR, INTERVAL) is None
+
 
 class TestMaskCmdline:
     def test_masks_secrets(self):

@@ -7,7 +7,7 @@ from gpusage.core.metrics import MetricAccum
 from gpusage.core.model import DeviceInfo, Job
 from gpusage.store.writer import Store
 from gpusage.tui.app import GpuSageApp
-from gpusage.tui.widgets import AxisChart
+from gpusage.tui.widgets import AxisChart, LiveTable
 
 T0_HOURS_AGO = 2
 
@@ -41,8 +41,17 @@ async def test_tui_views_and_keys(seeded_db):
     app = GpuSageApp(db_path=seeded_db, cfg=Config())
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause(0.8)
+        assert app.query_one("#dash-users").row_count == 1
+        # only the visible tab is loaded/painted; switching tabs fills them
+        assert app.query_one("#jobs-table").row_count == 0
+        await pilot.press("3")
+        await pilot.pause(0.5)
         assert app.query_one("#users-table").row_count == 1
+        await pilot.press("2")
+        await pilot.pause(0.5)
         assert app.query_one("#jobs-table").row_count == 1
+        await pilot.press("4")
+        await pilot.pause(0.5)
         assert len(app.query(".gpu-card")) == 1
         # each GPU card shows two axis charts: utilization and memory
         assert len(app.query(AxisChart)) == 2
@@ -67,3 +76,30 @@ async def test_tui_missing_db_shows_error(tmp_path):
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause(0.8)
         assert "cannot open" in str(app.query_one("#status-line").content)
+
+
+@pytest.mark.asyncio
+async def test_live_table_updates_in_place_and_keeps_cursor():
+    from textual.app import App
+
+    class Host(App):
+        def compose(self):
+            yield LiveTable(id="t")
+
+    app = Host()
+    async with app.run_test(size=(60, 20)) as pilot:
+        table = app.query_one(LiveTable)
+        table.add_columns("name", "value")
+        table.sync([(f"k{i}", (f"row{i}", str(i))) for i in range(10)])
+        table.move_cursor(row=6)
+        await pilot.pause()
+        # same keys, one value changed: cursor stays, the cell is updated
+        table.sync([(f"k{i}", (f"row{i}", str(i * (2 if i == 3 else 1)))) for i in range(10)])
+        await pilot.pause()
+        assert table.cursor_row == 6
+        assert table.get_cell("k3", list(table.columns)[1]) == "6"
+        # a row disappears: rebuilt, cursor follows its row key
+        table.sync([(f"k{i}", (f"row{i}", str(i))) for i in range(10) if i != 2])
+        await pilot.pause()
+        assert table.row_count == 9
+        assert table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value == "k6"

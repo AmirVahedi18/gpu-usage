@@ -17,6 +17,11 @@ from pathlib import Path
 from gpusage.core.metrics import hour_of
 from gpusage.core.model import ATTRIB_SYSTEM
 from gpusage.core.timewin import TimeWindow
+from gpusage.store.schema import SCHEMA_VERSION, schema_version
+
+
+class SchemaMismatch(RuntimeError):
+    pass
 
 
 def open_readonly(db_path: Path) -> sqlite3.Connection:
@@ -24,6 +29,18 @@ def open_readonly(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.create_function("REGEXP", 2, _regexp, deterministic=True)
+    version = schema_version(conn)
+    if version != SCHEMA_VERSION:
+        conn.close()
+        if version < SCHEMA_VERSION:
+            raise SchemaMismatch(
+                f"{db_path} is in an older format (schema v{version}); it is upgraded "
+                "when the daemon restarts — run packaging/migrate.sh on the daemon account"
+            )
+        raise SchemaMismatch(
+            f"{db_path} is schema v{version}, newer than this gpusage "
+            f"(v{SCHEMA_VERSION}); upgrade the package"
+        )
     return conn
 
 
@@ -80,7 +97,8 @@ class JobRow:
     end_reason: str | None
     runtime_s: float
     gpus: str  # comma-joined device indices, e.g. "0,1"
-    # Sample-derived metrics; None when raw samples were already pruned.
+    # Per-job totals; None for jobs whose samples were pruned before per-job
+    # stats existed (pre-v2 databases).
     residency_s: float | None
     utilized_s: float | None
     avg_util_pct: float | None
@@ -130,8 +148,13 @@ class Reader:
         start_hour = 0 if window.start is None else hour_of(window.start)
         return start_hour, window.end
 
-    def first_sample_ts(self) -> float | None:
-        return self.conn.execute("SELECT MIN(ts) FROM samples_gpu").fetchone()[0]
+    def first_data_ts(self) -> float | None:
+        """When recording began: the first tick that saw any GPU. Raw samples
+        are pruned after a day, so they cannot answer this."""
+        first = self.conn.execute("SELECT MIN(first_seen) FROM gpus").fetchone()[0]
+        if first is None:
+            first = self.conn.execute("SELECT MIN(ts) FROM samples_gpu").fetchone()[0]
+        return first
 
     def last_sample_ts(self) -> float | None:
         return self.conn.execute("SELECT MAX(ts) FROM samples_gpu").fetchone()[0]
@@ -279,8 +302,6 @@ class Reader:
         cmd_regex: str | None = None,
         include_system: bool = False,
         limit: int = 500,
-        nominal_interval: float = 5.0,
-        gap_factor: float = 2.0,
     ) -> list[JobRow]:
         now = window.end
         w_start = window.start if window.start is not None else 0.0
@@ -302,49 +323,34 @@ class Reader:
             params.append(cmd_regex)
         if gpu_idx is not None:
             clauses.append(
-                "EXISTS (SELECT 1 FROM samples_proc sp JOIN gpus g ON g.gpu_uuid = sp.gpu_uuid"
-                " WHERE sp.job_id = j.job_id AND g.idx = ?)"
+                "EXISTS (SELECT 1 FROM job_gpu_stats st JOIN gpus g ON g.gpu_uuid = st.gpu_uuid"
+                " WHERE st.job_id = j.job_id AND g.idx = ?)"
             )
             params.append(gpu_idx)
 
         rows = self.conn.execute(
-            f"""SELECT j.*, u.username FROM jobs j JOIN users u ON u.uid = j.uid
-                WHERE {' AND '.join(clauses)}
-                ORDER BY j.ended_at IS NOT NULL, j.started_at DESC
-                LIMIT ?""",
+            f"""WITH sel AS (
+                    SELECT j.*, u.username FROM jobs j JOIN users u ON u.uid = j.uid
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY j.ended_at IS NOT NULL, j.started_at DESC
+                    LIMIT ?)
+                SELECT sel.*,
+                       SUM(st.residency_s) residency_s, SUM(st.utilized_s) utilized_s,
+                       SUM(st.util_dt_sum) u_dt, SUM(st.util_known_dt) known_dt,
+                       MAX(st.peak_mem_mib) peak_mem_mib, SUM(st.gb_s) gb_s,
+                       GROUP_CONCAT(g.idx) gpu_idxs
+                FROM sel
+                LEFT JOIN job_gpu_stats st ON st.job_id = sel.job_id
+                LEFT JOIN gpus g ON g.gpu_uuid = st.gpu_uuid
+                GROUP BY sel.job_id
+                ORDER BY sel.ended_at IS NOT NULL, sel.started_at DESC""",
             (*params, limit),
         ).fetchall()
 
         out = []
-        cap = nominal_interval * gap_factor
         for j in rows:
-            agg = self.conn.execute(
-                """WITH d AS (
-                       SELECT sm_util_pct, mem_used_mib, gpu_uuid,
-                              COALESCE(MIN(MAX(ts - LAG(ts) OVER (
-                                  PARTITION BY gpu_uuid ORDER BY ts), 0), ?), ?) dt
-                       FROM samples_proc WHERE job_id = ?)
-                   SELECT SUM(dt) residency_s,
-                          SUM(CASE WHEN sm_util_pct IS NOT NULL
-                                   THEN sm_util_pct / 100.0 * dt END) utilized_s,
-                          SUM(CASE WHEN sm_util_pct IS NOT NULL THEN sm_util_pct * dt END) u_dt,
-                          SUM(CASE WHEN sm_util_pct IS NOT NULL THEN dt END) known_dt,
-                          MAX(mem_used_mib) peak_mem_mib,
-                          SUM(mem_used_mib / 1024.0 * dt) gb_s
-                   FROM d""",
-                (cap, nominal_interval, j["job_id"]),
-            ).fetchone()
-            gpus = ",".join(
-                str(r[0])
-                for r in self.conn.execute(
-                    """SELECT DISTINCT g.idx FROM samples_proc sp
-                       JOIN gpus g ON g.gpu_uuid = sp.gpu_uuid
-                       WHERE sp.job_id = ? ORDER BY g.idx""",
-                    (j["job_id"],),
-                )
-            )
-            has_samples = agg["residency_s"] is not None
-            known_dt = agg["known_dt"] if has_samples else None
+            idxs = sorted({int(i) for i in j["gpu_idxs"].split(",")}) if j["gpu_idxs"] else []
+            known_dt = j["known_dt"]
             out.append(
                 JobRow(
                     job_id=j["job_id"], uid=j["uid"], username=j["username"],
@@ -353,12 +359,12 @@ class Reader:
                     started_at=j["started_at"], ended_at=j["ended_at"],
                     end_reason=j["end_reason"],
                     runtime_s=(j["ended_at"] or now) - j["started_at"],
-                    gpus=gpus,
-                    residency_s=agg["residency_s"],
-                    utilized_s=agg["utilized_s"] if has_samples else None,
-                    avg_util_pct=(agg["u_dt"] / known_dt) if known_dt else None,
-                    peak_mem_mib=agg["peak_mem_mib"],
-                    gb_s=agg["gb_s"] if has_samples else None,
+                    gpus=",".join(str(i) for i in idxs),
+                    residency_s=j["residency_s"],
+                    utilized_s=j["utilized_s"],
+                    avg_util_pct=(j["u_dt"] / known_dt) if known_dt else None,
+                    peak_mem_mib=j["peak_mem_mib"],
+                    gb_s=j["gb_s"],
                 )
             )
         return out
@@ -402,17 +408,19 @@ class Reader:
         return last, devices, procs
 
     def gpu_series(
-        self, gpu_uuid: str, since: float, until: float | None = None
-    ) -> list[tuple[float, float, float]]:
+        self, since: float, until: float | None = None
+    ) -> dict[str, list[tuple[float, float, float]]]:
+        """{gpu_uuid: [(ts, util_pct, mem_used_mib), ...]} for every GPU, in
+        time order — one range scan over the (ts, gpu) primary key."""
         until = until if until is not None else time.time()
-        return [
-            (r["ts"], r["util_pct"], r["mem_used_mib"])
-            for r in self.conn.execute(
-                "SELECT ts, util_pct, mem_used_mib FROM samples_gpu"
-                " WHERE gpu_uuid = ? AND ts >= ? AND ts < ? ORDER BY ts",
-                (gpu_uuid, since, until),
-            )
-        ]
+        out: dict[str, list[tuple[float, float, float]]] = {}
+        for ts, uuid, util, mem in self.conn.execute(
+            "SELECT ts, gpu_uuid, util_pct, mem_used_mib FROM samples_gpu"
+            " WHERE ts >= ? AND ts < ? ORDER BY ts",
+            (since, until),
+        ):
+            out.setdefault(uuid, []).append((ts, util, mem))
+        return out
 
     def user_hour_series(self, uid: int, window: TimeWindow) -> list[tuple[int, float, float]]:
         """(hour_ts, residency_s, utilized_s) per hour — heatmap fuel."""
@@ -431,7 +439,7 @@ class Reader:
 
     def coverage(self, window: TimeWindow) -> float:
         """Fraction of the window actually observed (1.0 = no gaps)."""
-        first = self.first_sample_ts()
+        first = self.first_data_ts()
         duration = window.duration_s(first_data_ts=first)
         if duration <= 0:
             return 1.0

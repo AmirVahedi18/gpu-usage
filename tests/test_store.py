@@ -2,6 +2,7 @@ import math
 
 import pytest
 
+from gpusage.agg.integrator import JobDelta, TickIntegrator
 from gpusage.core.metrics import MetricAccum
 from gpusage.core.model import DeviceInfo, DeviceSample, Job, ProcSample, UTIL_PERPROC
 from gpusage.core.timewin import TimeWindow
@@ -31,6 +32,14 @@ def make_reader(store) -> Reader:
 
     conn.create_function("REGEXP", 2, lambda p, v: v is not None and re.search(p, v) is not None)
     return Reader(conn)
+
+
+def job_delta(last_ts, *segments) -> JobDelta:
+    """segments: (dt, util_pct, mem_mib) tuples."""
+    d = JobDelta(last_ts=last_ts)
+    for dt, util, mem in segments:
+        d.acc.add_segment(dt, util, mem)
+    return d
 
 
 def seed_dimensions(store):
@@ -88,9 +97,9 @@ class TestJobs:
         host = seed_dimensions(store)
         job = Job("j1", 1001, "alice", 4242, 100, "python train.py", "bare", started_at=T0)
         store.insert_job(job, host)
-        store.add_proc_samples(
-            [ProcSample(T0 + 30, "j1", "GPU-aaa", 90.0, 4096.0, UTIL_PERPROC)]
-        )
+        store.add_job_delta("j1", "GPU-aaa", job_delta(T0 + 20, (5.0, 90.0, 4096.0)))
+        store.add_job_delta("j1", "GPU-bbb", job_delta(T0 + 30, (5.0, 90.0, 4096.0)))
+        store.add_job_delta("j1", "GPU-aaa", job_delta(T0 + 25, (5.0, 90.0, 4096.0)))
         closed = store.close_open_jobs("lost", fallback_ts=T0 + 999)
         assert closed == 1
         ended_at, reason = store.conn.execute(
@@ -158,12 +167,11 @@ class TestReader:
                     started_at=T0, ended_at=T0 + 60, end_reason="exited"),
                 host,
             )
-            store.add_proc_samples(
-                [
-                    ProcSample(T0 + 5, "j1", "GPU-aaa", 100.0, 2048.0, UTIL_PERPROC),
-                    ProcSample(T0 + 10, "j1", "GPU-aaa", 50.0, 4096.0, UTIL_PERPROC),
-                ]
-            )
+            integrator = TickIntegrator(5.0)
+            for s in (ProcSample(T0 + 5, "j1", "GPU-aaa", 100.0, 2048.0, UTIL_PERPROC),
+                      ProcSample(T0 + 10, "j1", "GPU-aaa", 50.0, 4096.0, UTIL_PERPROC)):
+                for (job_id, gpu), d in integrator.integrate(s.ts, [], [(1001, s)]).job.items():
+                    store.add_job_delta(job_id, gpu, d)
         r = make_reader(store)
         window = TimeWindow(start=T0 - 10, end=T0 + 7200, label="test")
 
@@ -178,7 +186,21 @@ class TestReader:
 
         assert [j.username for j in r.jobs(window, cmd_regex="llama")] == ["alice"]
         assert [j.job_id for j in r.jobs(window, username="bob")] == ["j2"]
-        assert r.jobs(window, username="bob")[0].residency_s is None  # samples pruned/absent
+        assert r.jobs(window, username="bob")[0].residency_s is None  # no per-job stats
+        assert [j.job_id for j in r.jobs(window, gpu_idx=0)] == ["j1"]
+        assert r.jobs(window, gpu_idx=1) == []
+
+    def test_job_stats_upsert_adds_and_keeps_peaks(self, store):
+        seed_dimensions(store)
+        store.add_job_delta("j1", "GPU-aaa", job_delta(T0 + 5, (5.0, 80.0, 1000.0)))
+        store.add_job_delta("j1", "GPU-aaa", job_delta(T0 + 10, (5.0, 40.0, 3000.0)))
+        residency, utilized, peak_util, peak_mem, samples, last_ts = store.conn.execute(
+            "SELECT residency_s, utilized_s, peak_util_pct, peak_mem_mib, samples, last_ts"
+            " FROM job_gpu_stats"
+        ).fetchone()
+        assert residency == 10.0
+        assert math.isclose(utilized, 0.8 * 5 + 0.4 * 5)
+        assert (peak_util, peak_mem, samples, last_ts) == (80.0, 3000.0, 2, T0 + 10)
 
     def test_coverage_with_gap(self, store):
         seed_dimensions(store)

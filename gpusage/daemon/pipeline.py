@@ -48,3 +48,5 @@ class Pipeline:
                 self.store.add_user_rollup_delta(hour, uid, gpu_uuid, delta.acc, delta.occupied_s)
             for (hour, gpu_uuid), delta in deltas.gpu.items():
                 self.store.add_gpu_rollup_delta(hour, gpu_uuid, delta.acc, delta.occupied_s)
+            for (job_id, gpu_uuid), delta in deltas.job.items():
+                self.store.add_job_delta(job_id, gpu_uuid, delta)

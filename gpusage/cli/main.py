@@ -14,7 +14,7 @@ from pathlib import Path
 
 from gpusage.config import Config
 from gpusage.core.timewin import PRESET_ORDER, resolve
-from gpusage.store.reader import Reader
+from gpusage.store.reader import Reader, SchemaMismatch
 
 SORT_KEYS = {
     "user": lambda r: r.username.lower(),
@@ -96,7 +96,11 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    reader = Reader.open(db_path)
+    try:
+        reader = Reader.open(db_path)
+    except SchemaMismatch as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     try:
         window = resolve(args.window)
         from gpusage.cli import render
@@ -108,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
             reports.sort(key=SORT_KEYS[args.sort])
             print(render.render_users(reports, args.format, f"GPU usage by user — {title}"))
         elif args.cmd == "gpus":
-            first = reader.first_sample_ts()
+            first = reader.first_data_ts()
             print(render.render_gpus(
                 reader.gpu_reports(window), args.format, f"GPU summary — {title}",
                 window_s=window.duration_s(first_data_ts=first),
@@ -118,8 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             rows = reader.jobs(
                 window, username=args.user, gpu_idx=args.gpu, running=running,
                 cmd_regex=args.cmd_regex, include_system=args.include_system,
-                limit=args.limit, nominal_interval=cfg.sample_interval_s,
-                gap_factor=cfg.gap_factor,
+                limit=args.limit,
             )
             print(render.render_jobs(rows, args.format, f"Jobs — {title}"))
         return 0

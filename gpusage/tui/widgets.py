@@ -1,17 +1,23 @@
-"""Custom chart widget: a multi-row bar chart with a y-axis (tick labels +
-gridlines), used for the per-GPU utilization/memory history on the GPUs tab.
+"""Custom widgets.
 
-Textual's built-in Sparkline is a single row with no axis, which is too coarse
-once the chart is tall enough to be worth reading precisely. This widget
-trades that simplicity for row-accurate bars (via the unicode eighth-block
-characters for sub-row resolution) plus reference lines.
+AxisChart: a multi-row bar chart with a y-axis (tick labels + gridlines), used
+for the per-GPU utilization/memory history on the GPUs tab. Textual's built-in
+Sparkline is a single row with no axis, which is too coarse once the chart is
+tall enough to be worth reading precisely. This widget trades that simplicity
+for row-accurate bars (via the unicode eighth-block characters for sub-row
+resolution) plus reference lines.
+
+LiveTable: a DataTable that is re-synced every refresh by touching only the
+cells that changed.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from rich.text import Text
 
-from textual.widgets import Static
+from textual.widgets import DataTable, Static
 
 # From empty to full, in eighths of a row.
 _EIGHTHS = " ▁▂▃▄▅▆▇█"
@@ -30,6 +36,41 @@ def _pick_x_tick_interval(n_columns: int) -> int:
         if n_columns // candidate <= 10:
             return candidate
     return _X_TICK_CANDIDATES[-1]
+
+
+class LiveTable(DataTable):
+    """A DataTable fed a full snapshot of rows on every refresh.
+
+    ``sync`` updates only the cells that changed when the row keys are the
+    same as last time (the common case: numbers ticking up), and otherwise
+    rebuilds while keeping the cursor on the same row. Either way the view
+    does not jump back to the top every second, and an unchanged table costs
+    no repaint at all.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._synced: dict[str, Sequence] = {}
+
+    def sync(self, rows: list[tuple[str, Sequence]]) -> None:
+        keys = [k for k, _ in rows]
+        if keys and keys == list(self._synced):
+            columns = list(self.columns)
+            for key, cells in rows:
+                prev = self._synced[key]
+                for col, (old, new) in enumerate(zip(prev, cells)):
+                    if old != new:
+                        self.update_cell(key, columns[col], new, update_width=True)
+        else:
+            cursor_key = None
+            if self.row_count:
+                cursor_key = self.coordinate_to_cell_key(self.cursor_coordinate).row_key.value
+            self.clear()
+            for key, cells in rows:
+                self.add_row(*cells, key=key)
+            if cursor_key in keys:
+                self.move_cursor(row=keys.index(cursor_key))
+        self._synced = dict(rows)
 
 
 class AxisChart(Static):
@@ -71,39 +112,47 @@ class AxisChart(Static):
         cols: list[float | None] = [None] * (usable - len(tail)) + list(tail)
         n = len(cols)
 
-        # grid[row][col]: the glyph for that cell, or None if empty/no data yet.
-        grid: list[list[str | None]] = [[None] * n for _ in range(h)]
-        for col, v in enumerate(cols):
+        # heights[col]: filled height in eighths of a row, or None if no data yet.
+        full = h * 8
+        heights: list[int | None] = []
+        for v in cols:
             if v is None:
+                heights.append(None)
                 continue
             frac = 0.0 if self.y_max <= 0 else max(0.0, min(1.0, v / self.y_max))
-            units = round(frac * h * 8)
-            units = max(0, min(h * 8, units))
-            full_rows, remainder = divmod(units, 8)
-            for d in range(full_rows):
-                grid[h - 1 - d][col] = "█"
-            if remainder and full_rows < h:
-                grid[h - 1 - full_rows][col] = _EIGHTHS[remainder]
+            heights.append(max(0, min(full, round(frac * full))))
 
         # distance-from-bottom -> tick value, for the rows that get a label.
         ticks = {round(f * (h - 1)): f * self.y_max for f in _TICK_FRACS} if h > 1 \
             else {0: self.y_max}
 
-        lines = []
+        # Built as Text runs (consecutive same-style cells merged) rather than
+        # per-cell markup, which made each repaint ~10x slower.
+        text = Text()
+        bar_style, grid_style = self.color, "dim"
         for row in range(h):
             d = h - 1 - row
-            if d in ticks:
-                label = f"{ticks[d]:.0f}{self.unit}".rjust(label_w)
-            else:
-                label = " " * label_w
             is_tick_row = d in ticks
-            cells = []
-            for c in grid[row]:
-                if c is None:
-                    cells.append("[dim]┈[/]" if is_tick_row else " ")
+            label = f"{ticks[d]:.0f}{self.unit}".rjust(label_w) if is_tick_row else " " * label_w
+            text.append(label, "dim")
+            text.append(" ")
+            text.append("│", "dim")
+            run_style: str | None = None
+            run: list[str] = []
+            for units in heights:
+                filled = 0 if units is None else units - d * 8
+                if filled <= 0:
+                    glyph, style = ("┈", grid_style) if is_tick_row else (" ", None)
                 else:
-                    cells.append(f"[{self.color}]{c}[/]")
-            lines.append(f"[dim]{label}[/] [dim]│[/]{''.join(cells)}")
+                    glyph, style = _EIGHTHS[min(8, filled)], bar_style
+                if style != run_style and run:
+                    text.append("".join(run), run_style)
+                    run = []
+                run_style = style
+                run.append(glyph)
+            if run:
+                text.append("".join(run), run_style)
+            text.append("\n")
 
         # x-axis: gridline with tick marks, then a row of "Ns ago" labels
         # (rightmost column, "now", is distance 0).
@@ -112,19 +161,20 @@ class AxisChart(Static):
             "┬" if interval and (n - 1 - col) % interval == 0 else "─"
             for col in range(n)
         ]
-        lines.append(" " * label_w + " [dim]└" + "".join(axis_chars) + "[/]")
+        text.append(" " * label_w + " ")
+        text.append("└" + "".join(axis_chars), "dim")
+        text.append("\n")
 
         tick_row = [" "] * (prefix_w + n)
         if interval:
             dist = 0
             while dist < n:
                 col = n - 1 - dist
-                text = "now" if dist == 0 else f"{dist}s"
-                start = prefix_w + col - len(text) + 1
-                end = start + len(text)
+                label = "now" if dist == 0 else f"{dist}s"
+                start = prefix_w + col - len(label) + 1
+                end = start + len(label)
                 if start >= prefix_w and end <= len(tick_row):
-                    tick_row[start:end] = list(text)
+                    tick_row[start:end] = list(label)
                 dist += interval
-        lines.append(f"[dim]{''.join(tick_row)}[/]")
-
-        return Text.from_markup("\n".join(lines))
+        text.append("".join(tick_row), "dim")
+        return text

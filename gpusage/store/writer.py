@@ -8,14 +8,23 @@ inconsistent.
 
 from __future__ import annotations
 
+import gzip
 import os
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from gpusage.core.metrics import MetricAccum
 from gpusage.core.model import DeviceInfo, DeviceSample, Job, ProcSample
-from gpusage.store.schema import apply_migrations
+from gpusage.store.schema import MigrationContext, apply_migrations
+
+if TYPE_CHECKING:
+    from gpusage.agg.integrator import JobDelta
+
+# Raw per-tick tables: a short-lived cache that rollups and job stats summarize.
+RAW_TABLES = ("samples_gpu", "samples_proc")
 
 
 def _chmod_quiet(path: Path, mode: int) -> None:
@@ -59,9 +68,40 @@ ON CONFLICT(hour_ts, gpu_uuid) DO UPDATE SET
     samples = samples + excluded.samples
 """
 
+_JOB_STATS_UPSERT = """
+INSERT INTO job_gpu_stats(
+    job_id, gpu_uuid, residency_s, utilized_s, gb_s, util_dt_sum, util_known_dt,
+    mem_dt_sum, dt_sum, peak_util_pct, peak_mem_mib, samples, last_ts)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(job_id, gpu_uuid) DO UPDATE SET
+    residency_s = residency_s + excluded.residency_s,
+    utilized_s = utilized_s + excluded.utilized_s,
+    gb_s = gb_s + excluded.gb_s,
+    util_dt_sum = util_dt_sum + excluded.util_dt_sum,
+    util_known_dt = util_known_dt + excluded.util_known_dt,
+    mem_dt_sum = mem_dt_sum + excluded.mem_dt_sum,
+    dt_sum = dt_sum + excluded.dt_sum,
+    peak_util_pct = MAX(peak_util_pct, excluded.peak_util_pct),
+    peak_mem_mib = MAX(peak_mem_mib, excluded.peak_mem_mib),
+    samples = samples + excluded.samples,
+    last_ts = MAX(last_ts, excluded.last_ts)
+"""
+
+
+def job_stats_row(job_id: str, gpu_uuid: str, delta: "JobDelta") -> tuple:
+    a = delta.acc
+    return (job_id, gpu_uuid, a.residency_s, a.utilized_s, a.gb_s, a.util_dt_sum,
+            a.util_known_dt, a.mem_dt_sum, a.dt_sum, a.peak_util_pct, a.peak_mem_mib,
+            a.samples, delta.last_ts)
+
 
 class Store:
-    def __init__(self, db_path: Path, visibility: str = "open") -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        visibility: str = "open",
+        migration_ctx: MigrationContext | None = None,
+    ) -> None:
         self.db_path = db_path
         self.visibility = visibility
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,11 +110,14 @@ class Store:
             # into the data dir regardless of the daemon account's umask.
             _chmod_quiet(db_path.parent, 0o755)
         self.conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
+        # Only takes effect on a brand-new file (must precede WAL); existing
+        # databases are converted by the v2 migration's VACUUM.
+        self.conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA synchronous = NORMAL")
         self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.execute("PRAGMA foreign_keys = ON")
-        apply_migrations(self.conn)
+        apply_migrations(self.conn, migration_ctx)
         self.fix_permissions()
         self._host_ids: dict[str, int] = {}
         self._known_users: set[int] = set()
@@ -194,7 +237,7 @@ class Store:
         cur = self.conn.execute(
             """UPDATE jobs SET
                    ended_at = COALESCE(
-                       (SELECT MAX(ts) FROM samples_proc WHERE samples_proc.job_id = jobs.job_id),
+                       (SELECT MAX(last_ts) FROM job_gpu_stats s WHERE s.job_id = jobs.job_id),
                        MIN(jobs.started_at, ?)),
                    end_reason = ?
                WHERE ended_at IS NULL""",
@@ -206,7 +249,7 @@ class Store:
 
     def add_device_samples(self, samples: list[DeviceSample]) -> None:
         self.conn.executemany(
-            "INSERT INTO samples_gpu(ts, gpu_uuid, util_pct, mem_used_mib, power_w, temp_c,"
+            "INSERT OR REPLACE INTO samples_gpu(ts, gpu_uuid, util_pct, mem_used_mib, power_w, temp_c,"
             " sm_clock_mhz) VALUES(?,?,?,?,?,?,?)",
             [(s.ts, s.gpu_uuid, s.util_pct, s.mem_used_mib, s.power_w, s.temp_c, s.sm_clock_mhz)
              for s in samples],
@@ -239,6 +282,9 @@ class Store:
              acc.peak_util_pct, acc.peak_mem_mib, acc.samples),
         )
 
+    def add_job_delta(self, job_id: str, gpu_uuid: str, delta: "JobDelta") -> None:
+        self.conn.execute(_JOB_STATS_UPSERT, job_stats_row(job_id, gpu_uuid, delta))
+
     def delete_rollups_between(self, lo_hour: int, hi_hour: int) -> None:
         self.conn.execute(
             "DELETE FROM rollup_user_hour WHERE hour_ts >= ? AND hour_ts < ?", (lo_hour, hi_hour)
@@ -264,15 +310,42 @@ class Store:
     def prune_raw_samples(self, before_ts: float) -> tuple[int, int]:
         gpu = self.conn.execute("DELETE FROM samples_gpu WHERE ts < ?", (before_ts,)).rowcount
         proc = self.conn.execute("DELETE FROM samples_proc WHERE ts < ?", (before_ts,)).rowcount
+        if gpu or proc:
+            # Rebuild uses this to avoid recomputing hours whose raw data is gone.
+            self.set_meta("raw_pruned_before", repr(before_ts))
         return gpu, proc
+
+    def incremental_vacuum(self) -> None:
+        """Return free pages to the filesystem (auto_vacuum=INCREMENTAL)."""
+        # The pragma frees one page per step: it must be stepped to the end.
+        self.conn.execute("PRAGMA incremental_vacuum").fetchall()
 
     def integrity_check(self) -> str:
         return self.conn.execute("PRAGMA integrity_check").fetchone()[0]
 
     def backup_to(self, dest: Path) -> None:
+        """Write a gzip-compressed snapshot to ``dest`` (e.g. usage-DATE.db.gz).
+
+        Raw samples are left out: they are a day-long cache that the rollups
+        and job stats already summarize, and they dominate the file size. The
+        snapshot is a regular database once gunzipped.
+        """
         dest.parent.mkdir(parents=True, exist_ok=True)
-        target = sqlite3.connect(dest)
+        tmp_db = dest.with_name(dest.name + ".tmp-db")
+        tmp_gz = dest.with_name(dest.name + ".tmp")
         try:
-            self.conn.backup(target)
+            target = sqlite3.connect(tmp_db, isolation_level=None)
+            try:
+                self.conn.backup(target)
+                for table in RAW_TABLES:
+                    target.execute(f"DELETE FROM {table}")
+                target.execute("PRAGMA journal_mode = DELETE")
+                target.execute("VACUUM")
+            finally:
+                target.close()
+            with open(tmp_db, "rb") as src, gzip.open(tmp_gz, "wb", compresslevel=6) as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            os.replace(tmp_gz, dest)
         finally:
-            target.close()
+            for leftover in (tmp_db, tmp_gz):
+                leftover.unlink(missing_ok=True)

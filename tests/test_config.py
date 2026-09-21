@@ -27,6 +27,14 @@ class TestConfigPaths:
         assert cfg.log_file == project_dir / "var/gpusaged.log"
         assert cfg.tui_refresh_interval_s == 1.0
 
+    def test_raw_retention_defaults_to_one_day_and_must_be_positive(self, project_dir):
+        assert Config.load().raw_retention_days == 1.0
+        (project_dir / "gpusage.toml").write_text("raw_retention_days = 0.5\n")
+        assert Config.load().raw_retention_days == 0.5
+        (project_dir / "gpusage.toml").write_text("raw_retention_days = 0\n")
+        with pytest.raises(ValueError, match="raw_retention_days"):
+            Config.load()
+
     def test_tui_refresh_interval_configurable(self, project_dir):
         (project_dir / "gpusage.toml").write_text("tui_refresh_interval_s = 0.25\n")
         assert Config.load().tui_refresh_interval_s == 0.25

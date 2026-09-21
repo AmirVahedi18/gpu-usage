@@ -17,7 +17,9 @@ gap_factor = 2.0
 
 tui_refresh_interval_s = 1.0       # how often the TUI repaints (override with --refresh)
 
-raw_retention_days = 30
+# Raw per-tick samples are a short cache (live charts, `gpusaged rebuild`);
+# rollups and per-job totals keep the full history. 1 day keeps the database small.
+raw_retention_days = 1
 maintenance_hour_local = 3
 
 # "open": database world-readable, every user sees everything (default).

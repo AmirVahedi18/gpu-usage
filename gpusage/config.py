@@ -95,7 +95,10 @@ class Config:
     # integrated over (daemon stall, suspend); it becomes a coverage gap instead.
     gap_factor: float = 2.0
 
-    raw_retention_days: int = 30
+    # Raw per-tick samples are only a short cache (live charts, `gpusaged
+    # rebuild`); rollups and per-job stats keep the history forever. Fractional
+    # days are fine (0.5 = 12 h).
+    raw_retention_days: float = 1.0
     maintenance_hour_local: int = 3
 
     visibility: str = "open"  # "open" | "restricted"
@@ -135,6 +138,10 @@ class Config:
             cfg = replace(cfg, db_path=Path(os.environ["GPUSAGE_DB"]).expanduser())
         if cfg.visibility not in ("open", "restricted"):
             raise ValueError(f"visibility must be 'open' or 'restricted', got {cfg.visibility!r}")
+        if cfg.raw_retention_days <= 0:
+            raise ValueError(
+                f"raw_retention_days must be > 0, got {cfg.raw_retention_days!r}"
+            )
         if cfg.tui_refresh_interval_s <= 0:
             raise ValueError(
                 f"tui_refresh_interval_s must be > 0, got {cfg.tui_refresh_interval_s!r}"
