@@ -58,7 +58,9 @@ def make_v1_db(path):
 
 
 def device_ticks():
-    return [OLD + i * INTERVAL for i in range(20)] + [RECENT + i * INTERVAL for i in range(201)]
+    # ends with idle ticks after the last process sample, as on a compute
+    # server whose GPUs were idle when the daemon stopped
+    return [OLD + i * INTERVAL for i in range(20)] + [RECENT + i * INTERVAL for i in range(211)]
 
 
 def expected_job_stats(samples):

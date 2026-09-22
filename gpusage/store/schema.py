@@ -75,7 +75,8 @@ def _v2_compact_storage(conn: sqlite3.Connection, ctx: MigrationContext) -> None
             log.info("backfilling per-job stats from %d raw process samples ...", n_rows)
         integrator = TickIntegrator(ctx.sample_interval_s, ctx.gap_factor)
         totals: dict = {}
-        dev_ticks = (r[0] for r in conn.execute("SELECT DISTINCT ts FROM samples_gpu ORDER BY ts"))
+        dev_cur = conn.execute("SELECT DISTINCT ts FROM samples_gpu ORDER BY ts")
+        dev_ticks = (r[0] for r in dev_cur)
         next_dev = next(dev_ticks, None)
         proc_rows = conn.execute(
             "SELECT ts, job_id, gpu_uuid, sm_util_pct, mem_used_mib, util_method"
@@ -92,6 +93,10 @@ def _v2_compact_storage(conn: sqlite3.Connection, ctx: MigrationContext) -> None
                     totals[key] = d
                 else:
                     mine.merge(d)
+        # Device ticks after the last process sample (GPUs idle at the end)
+        # are never read; an unfinished cursor keeps samples_gpu locked
+        # against the DROP TABLE below ("database table is locked").
+        dev_cur.close()
         from gpusage.store.writer import job_stats_row  # lazy: writer imports schema
 
         conn.executemany(
